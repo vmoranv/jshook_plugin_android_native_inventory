@@ -1,144 +1,122 @@
-import { createExtension } from '@jshookmcp/extension-sdk/plugin';
+import {
+  createExtension,
+  errorResponse,
+  jsonResponse,
+} from '@jshookmcp/extension-sdk/plugin';
 import type {
   PluginLifecycleContext,
   ToolArgs,
   ToolResponse,
 } from '@jshookmcp/extension-sdk/plugin';
 
-const PLUGIN_SLUG = 'template-plugin';
+const PLUGIN_ID = 'io.github.vmoranv.android.native-inventory';
+const PLUGIN_VERSION = '0.0.1';
+const TOOL_NAME = 'android_native_inventory';
 
-function jsonResponse(payload: Record<string, unknown>, isError = false): ToolResponse {
-  return {
-    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
-    isError,
-  };
+type JsonRecord = Record<string, unknown>;
+type NativeLibEntry = { path: string; abi: string; name: string };
+
+function readTextContent(result: ToolResponse): string {
+  const block = result.content.find(
+    (item): item is { type: 'text'; text: string } =>
+      item.type === 'text' && typeof item.text === 'string',
+  );
+  if (!block) throw new Error('Tool did not return text content');
+  return block.text;
 }
 
-function errorResponse(
-  tool: string,
-  error: unknown,
-  extra: Record<string, unknown> = {},
-): ToolResponse {
-  return jsonResponse(
-    {
-      success: false,
-      tool,
-      error: error instanceof Error ? error.message : String(error),
-      ...extra,
-    },
-    true,
+function parseToolPayload(result: ToolResponse): JsonRecord {
+  const parsed = JSON.parse(readTextContent(result)) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Tool did not return a JSON object');
+  }
+  return parsed as JsonRecord;
+}
+
+async function invokeJsonTool(
+  ctx: PluginLifecycleContext,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<JsonRecord> {
+  return parseToolPayload(await ctx.invokeTool(name, args));
+}
+
+function isNativeLibEntry(value: unknown): value is NativeLibEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.path === 'string' &&
+    typeof record.abi === 'string' &&
+    typeof record.name === 'string'
   );
 }
 
-function getPluginBooleanConfig(
-  ctx: PluginLifecycleContext,
-  slug: string,
-  key: string,
-  fallback: boolean,
-): boolean {
-  const value = ctx.getConfig(`plugins.${slug}.${key}`, fallback);
-  return typeof value === 'boolean' ? value : fallback;
-}
-
-async function handleHealth(_args: ToolArgs, ctx: PluginLifecycleContext) {
-  return jsonResponse({
-    success: true,
-    pluginId: ctx.pluginId,
-    loadedAt: ctx.getRuntimeData('loadedAt') ?? null,
-    enabled: getPluginBooleanConfig(ctx, PLUGIN_SLUG, 'enabled', true),
-    defaultBaseUrl: ctx.getConfig(`plugins.${PLUGIN_SLUG}.baseUrl`, 'https://example.com'),
-  });
-}
-
-async function handleParallelSurfaceScan(args: ToolArgs, ctx: PluginLifecycleContext) {
-  const includeLinks = args.includeLinks !== false;
-  const jobs: Array<Promise<unknown>> = [
-    ctx.invokeTool('page_local_storage', { action: 'get' }),
-    ctx.invokeTool('page_cookies', { action: 'get' }),
-  ];
-
-  if (includeLinks) {
-    jobs.push(ctx.invokeTool('page_get_all_links', {}));
+async function handleNativeInventory(args: ToolArgs, ctx: PluginLifecycleContext) {
+  const apkPath = typeof args.apkPath === 'string' ? args.apkPath.trim() : '';
+  if (!apkPath) {
+    return errorResponse(TOOL_NAME, new Error('apkPath is required'));
   }
-
-  const results = await Promise.all(jobs);
-
-  return jsonResponse({
-    success: true,
-    includeLinks,
-    localStorage: results[0] as Record<string, unknown>,
-    cookies: results[1] as Record<string, unknown>,
-    links: includeLinks ? (results[2] as Record<string, unknown>) : undefined,
-  });
-}
-
-async function handleOpenapiProbe(args: ToolArgs, ctx: PluginLifecycleContext) {
-  const baseUrl =
-    typeof args.baseUrl === 'string'
-      ? args.baseUrl
-      : String(ctx.getConfig(`plugins.${PLUGIN_SLUG}.baseUrl`, 'https://example.com'));
 
   try {
-    return await ctx.invokeTool('api_probe_batch', {
-      baseUrl,
-      autoInjectAuth: true,
-      paths: ['/docs', '/openapi.json', '/api/openapi.json', '/swagger.json'],
-      includeBodyStatuses: [200, 201, 204],
-      maxBodySnippetLength: 800,
+    const payload = await invokeJsonTool(ctx, 'apk_native_libs_list', { apkPath });
+    const rawLibraries = Array.isArray(payload.libraries) ? payload.libraries : [];
+    const libraries = rawLibraries.filter(isNativeLibEntry);
+
+    const abiCounts = libraries.reduce<Record<string, number>>((acc, entry) => {
+      acc[entry.abi] = (acc[entry.abi] ?? 0) + 1;
+      return acc;
+    }, {});
+
+    const groupedByAbi = Object.fromEntries(
+      Object.entries(
+        libraries.reduce<Record<string, string[]>>((acc, entry) => {
+          acc[entry.abi] ??= [];
+          acc[entry.abi].push(entry.name);
+          return acc;
+        }, {}),
+      ).map(([abi, names]) => [abi, names.sort((left, right) => left.localeCompare(right))]),
+    );
+
+    const hintFlags = {
+      includesFlutterEngine: libraries.some((entry) => entry.name === 'libflutter.so'),
+      includesAppPayload: libraries.some((entry) => entry.name === 'libapp.so'),
+      includesNativeLoader: libraries.some((entry) => entry.name === 'libloader.so'),
+      includesSecurityNames: libraries
+        .map((entry) => entry.name.toLowerCase())
+        .filter((name) => /sec|protect|shield|guard|encrypt|crypto/.test(name)),
+    };
+
+    return jsonResponse({
+      success: true,
+      apkPath,
+      totalNativeLibraries: libraries.length,
+      abiCounts,
+      groupedByAbi,
+      hintFlags,
+      libraries,
     });
   } catch (error) {
-    return errorResponse('template_openapi_probe', error, { baseUrl });
+    return errorResponse(TOOL_NAME, error, { apkPath });
   }
 }
 
-export default createExtension('io.github.example.template-plugin', '0.1.1')
+export default createExtension(PLUGIN_ID, PLUGIN_VERSION)
+  .name('Android Native Inventory')
+  .description('Inventory packaged Android native libraries, ABI coverage, and common Flutter/native RE indicators.')
+  .author('vmoranv')
+  .sourceRepo('https://github.com/vmoranv/jshook_plugin_android_native_inventory')
   .compatibleCore('>=0.1.0')
-  .allowTool([
-    'page_local_storage',
-    'page_cookies',
-    'page_get_all_links',
-    'api_probe_batch',
-  ])
-  .configDefault(`plugins.${PLUGIN_SLUG}.enabled`, true)
-  .configDefault(`plugins.${PLUGIN_SLUG}.baseUrl`, 'https://example.com')
-  .metric([
-    'template_plugin_health_calls_total',
-    'template_parallel_surface_scan_calls_total',
-    'template_openapi_probe_calls_total',
-  ])
+  .profile(['workflow', 'full'])
+  .allowTool('apk_native_libs_list')
+  .metric('android_native_inventory_calls_total')
   .tool(
-    'template_plugin_health',
-    'Return plugin status, load time, and default config values.',
-    {},
-    handleHealth,
-  )
-  .tool(
-    'template_parallel_surface_scan',
-    'Run Promise.all against built-in page tools to collect localStorage, cookies, and optional links.',
+    TOOL_NAME,
+    'List APK native libraries, group them by ABI, and highlight useful reverse-engineering hints.',
     {
-      includeLinks: {
-        type: 'boolean',
-        description: 'Whether to include page_get_all_links in the parallel scan.',
-      },
-    },
-    handleParallelSurfaceScan,
-  )
-  .tool(
-    'template_openapi_probe',
-    'Call api_probe_batch against a target baseUrl to discover Swagger/OpenAPI endpoints.',
-    {
-      baseUrl: {
+      apkPath: {
         type: 'string',
-        description: 'Target origin, for example https://example.com',
+        description: 'Absolute or relative path to the target APK file.',
       },
     },
-    handleOpenapiProbe,
-  )
-  .onLoad((ctx) => {
-    ctx.setRuntimeData('loadedAt', new Date().toISOString());
-  })
-  .onValidate((ctx: PluginLifecycleContext) => {
-    const enabled = getPluginBooleanConfig(ctx, PLUGIN_SLUG, 'enabled', true);
-    if (!enabled) return { valid: false, errors: ['Plugin disabled by config'] };
-    return { valid: true, errors: [] };
-  });
+    handleNativeInventory,
+  );
